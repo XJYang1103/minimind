@@ -1,6 +1,7 @@
 import torch
 from torch import optim, nn
 
+# 创建 apply_lora()，提供给 train_lora.py使用
 
 # 定义Lora网络结构
 class LoRA(nn.Module):
@@ -22,7 +23,7 @@ class LoRA(nn.Module):
         return self.B(self.A(x))  
 
 #创建lora分支，但是还需要load来加载AB矩阵
-# 把A B 在forward时把得到的结果相加，但是矩阵 W 没变
+# 把A B 在forward时把得到的结果相加，但是矩阵 W 没变、
 def apply_lora(model, rank=16):
     for name, module in model.named_modules():
         if isinstance(module, nn.Linear) and module.in_features == module.out_features:

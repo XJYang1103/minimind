@@ -20,17 +20,24 @@ from torch.nn.parallel import DistributedDataParallel
 from transformers import AutoTokenizer
 
 
-# ===== 计算每个 token 的 logprob =====
+# ===== 计算每个 token 的 log π =====
+# 接收的是已经生成好的“问题＋回答”的 token ID
+# 用推理model 预测下一个token，得到概率分布
 def compute_per_token_logps(model, input_ids: Tensor, n_keep: int, attention_mask: Optional[Tensor] = None) -> Tensor:
     if n_keep <= 0:
         return input_ids.new_empty((input_ids.size(0), 0), dtype=torch.float32)
     unwrapped = model.module if isinstance(model, DistributedDataParallel) else model
     input_ids = input_ids.detach().clone() if input_ids.is_inference() else input_ids
-    logits = unwrapped(input_ids, attention_mask=attention_mask, logits_to_keep=n_keep + 1).logits[:, :-1, :]
+    # n_keep是有多少个回答token。logits_to_keep：保留输入序列最后多少个位置计算词表分数 logits。
+    # 输入位置：     0       1       2       3
+    # 输入 token：  A       B       C       D
+    # logits_to_keep=3，只保留BCD。而且由于logits[:, :-1, :]，D被删掉
+    logits = unwrapped(input_ids, attention_mask=attention_mask, logits_to_keep=n_keep + 1).logits[:, :-1, :]  # (batch,token数,词表分数)，-1表示不取最后一个token的分数
     per_token_logps = []
     for logits_row, ids_row in zip(logits, input_ids[:, -n_keep:]):
         ids_row = ids_row.detach().clone() if ids_row.is_inference() else ids_row
         per_token_logps.append(
+            #只需要 实际被采样的token 的概率
             torch.gather(logits_row.log_softmax(dim=-1), 1, ids_row.unsqueeze(1)).squeeze(1)
         )
     return torch.stack(per_token_logps)
@@ -72,24 +79,30 @@ class TorchRolloutEngine(RolloutEngine):
         model = self.policy_model.module if isinstance(self.policy_model, DistributedDataParallel) else self.policy_model
         ctx = self.autocast_ctx if self.autocast_ctx else nullcontext()
         with torch.no_grad(), ctx:
+            # 对prompt生成回答
             output_ids = model.generate(
+                #重复生成G个prompt （GRPO)
                 input_ids=prompt_ids.repeat_interleave(num_generations, dim=0),
                 attention_mask=attention_mask.repeat_interleave(num_generations, dim=0),
                 max_new_tokens=max_new_tokens,
-                do_sample=True,
+                do_sample=True,  #随机采样
                 temperature=temperature,
                 num_return_sequences=1,
                 pad_token_id=self.tokenizer.pad_token_id,
                 eos_token_id=self.tokenizer.eos_token_id,
             ).clone()  # [B*num_gen, P+R]
-            prompt_len = prompt_ids.size(1)
-            completion_ids = output_ids[:, prompt_len:]  # [B*num_gen, R]
+
+            prompt_len = prompt_ids.size(1) # 从输入的prompt序列（batch,len）里面，找到prompt的长度
+            completion_ids = output_ids[:, prompt_len:]  #在第1维中，把回答切出来
+
             full_mask = torch.cat([attention_mask.repeat_interleave(num_generations, dim=0), attention_mask.new_ones(output_ids.size(0), completion_ids.size(1))], dim=1)
+            # 计算log π
             per_token_logps = compute_per_token_logps(self.policy_model, output_ids, completion_ids.size(1), attention_mask=full_mask)
+        
         completions = self.tokenizer.batch_decode(completion_ids, skip_special_tokens=True)
         return RolloutResult(output_ids, completion_ids, per_token_logps, completions,
-                             prompt_ids.new_full((output_ids.size(0),), prompt_len),
-                             attention_mask.new_ones(output_ids.size(0), completion_ids.size(1)))
+                            prompt_ids.new_full((output_ids.size(0),), prompt_len),
+                            attention_mask.new_ones(output_ids.size(0), completion_ids.size(1)))
     
     def update_policy(self, model: torch.nn.Module):
         self.policy_model = model

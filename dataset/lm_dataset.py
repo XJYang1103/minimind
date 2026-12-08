@@ -251,12 +251,24 @@ class RLAIFDataset(Dataset):
 
     def __len__(self):
         return len(self.samples)
+    
+# 构建一个只有问题的数据集，去除掉回答。然后构造成一个prompt 模版
 
+# {
+#     "id": "math_001",
+
+#     "conversations": [
+#     {"role": "user", "content": "一加一等于几？"},  问题1
+#     {"role": "assistant", "content": "二"}    回答1
+#     ],
+#     ...
+# }
+# 传入一个json样本，里面"conversations"字段可以包含多轮对话
     def create_chat_prompt(self, conversations):
         conversations = pre_processing_chat(conversations)
         use_thinking = random.random() < self.thinking_ratio
         return self.tokenizer.apply_chat_template(
-            conversations[:-1],
+            conversations[:-1],  # 取出"conversations"字段的，除去最后一列，把答案列去掉，只保留问题
             tokenize=False,
             open_thinking=use_thinking,
             add_generation_prompt=True

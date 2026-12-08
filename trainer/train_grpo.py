@@ -27,6 +27,9 @@ from trainer.rollout_engine import create_rollout_engine
 
 warnings.filterwarnings('ignore')
 
+"""
+调用trainer\rollout_engine.py 和 dataset\lm_dataset.py  开始正式的grpo训练
+"""
 
 def rep_penalty(text, n=3, cap=0.5):
     toks = re.findall(r"\w+|[^\w\s]", text.lower())
@@ -35,14 +38,14 @@ def rep_penalty(text, n=3, cap=0.5):
 
 
 def calculate_rewards(prompts, responses, reward_model):
-    rewards = torch.zeros(len(responses), device=args.device)
+    rewards = torch.zeros(len(responses), device=args.device)  #初始化一个奖励0
 
     with torch.no_grad():
         reward_model_scores = []
         batch_size = len(prompts)
 
         for i in range(batch_size):
-            for j in range(args.num_generations):
+            for j in range(args.num_generations):  # num_generations= G  把问题组和prompt配对
                 response_idx = i * args.num_generations + j
                 response = responses[response_idx]
                 prompt = prompts[i]
@@ -51,14 +54,16 @@ def calculate_rewards(prompts, responses, reward_model):
                 matches = re.findall(pattern, prompt, re.DOTALL)
                 messages = [{"role": role, "content": content.strip()} for role, content in matches]
                 answer = response
+                # 添加长度奖励
                 rewards[response_idx] += 0.5 if 20 <= len(response.strip()) <= 800 else -0.5
                 if '</think>' in response:
                     thinking_content, answer_content = response.split('</think>', 1)
                     rewards[response_idx] += 1.0 if 20 <= len(thinking_content.strip()) <= 300 else -0.5
                     rewards[response_idx] += 0.25 if response.count('</think>') == 1 else -0.25
                     answer = answer_content.strip()
+                # 回答里反复出现相同内容，就扣一些奖励
                 rewards[response_idx] -= rep_penalty(answer)
-
+                #计算奖励得分
                 score = reward_model.get_score(messages, answer)
                 reward_model_scores.append(score)
 
@@ -67,12 +72,14 @@ def calculate_rewards(prompts, responses, reward_model):
 
     return rewards
 
-
+# 遍历一轮 DataLoader，其中包含多次 rollout 和参数更新。
 def grpo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_model, start_step=0, wandb=None, use_sglang=False):
+    
     for step, batch in enumerate(loader, start=start_step + 1):
+        # 先一次rollout，然后内部更新多轮，之后再接着取rollout，直到把数据全部rollout完成
         prompts = batch['prompt']  # list[str], length B
         prompt_inputs = tokenizer(prompts, return_tensors="pt", padding=True, return_token_type_ids=False,
-                                  padding_side="left", add_special_tokens=False).to(args.device)
+                                    padding_side="left", add_special_tokens=False).to(args.device)
         if args.max_seq_len:
             prompt_inputs["input_ids"] = prompt_inputs["input_ids"][:, -args.max_seq_len:]
             prompt_inputs["attention_mask"] = prompt_inputs["attention_mask"][:, -args.max_seq_len:]
@@ -118,30 +125,45 @@ def grpo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_mod
                     Logger(f"[DEBUG] gen[{j}] reward={rewards[idx].item():.4f}")
                 Logger('='*100)
 
+        #原本的rewards(1,)，把所有prompt的G个问题都写到一条里面
         grouped_rewards = rewards.view(-1, args.num_generations)  # [B, num_gen]
+        #计算均值，标准差
         mean_r = grouped_rewards.mean(dim=1).repeat_interleave(args.num_generations)  # [B*num_gen]
         std_r = grouped_rewards.std(dim=1, unbiased=False).repeat_interleave(args.num_generations)  # [B*num_gen]
+        #优势 Advantages
         advantages = (rewards - mean_r) / (std_r + 1e-4)  # [B*num_gen]
 
+        # mask掉无效的token，只对有效token保留A，用来后面记录loss
         completion_pad_mask = rollout_result.completion_mask.to(args.device).bool()
         is_eos = (completion_ids == tokenizer.eos_token_id) & completion_pad_mask  # [B*num_gen, R]
         eos_idx = torch.full((is_eos.size(0),), is_eos.size(1) - 1, dtype=torch.long, device=args.device)
         eos_idx[is_eos.any(dim=1)] = is_eos.int().argmax(dim=1)[is_eos.any(dim=1)]
         completion_mask = ((torch.arange(is_eos.size(1), device=args.device).expand(is_eos.size(0), -1) <= eos_idx.unsqueeze(1)) & completion_pad_mask).int()  # [B*num_gen, R]
 
+        # KL 惩罚  
         kl_div = ref_per_token_logps - per_token_logps
         per_token_kl = torch.exp(kl_div) - kl_div - 1  # [B*num_gen, R]
-        ratio = torch.exp(per_token_logps - old_per_token_logps)  # [B*num_gen, R]
+        # 概率比
+        ratio = torch.exp(per_token_logps - old_per_token_logps)  #用exp还原 log当前-log旧的 = 当前/旧的
+
+        # clip 概率比
         if args.loss_type == "cispo":
             clamped_ratio = torch.clamp(ratio, max=args.epsilon_high).detach()
             per_token_loss = -(clamped_ratio * advantages.unsqueeze(1) * per_token_logps - args.beta * per_token_kl)
-        else:
-            clipped_ratio = torch.clamp(ratio, 1 - args.epsilon, 1 + args.epsilon)
+        else: # A+KL+r
+            clipped_ratio = torch.clamp(ratio, 1 - args.epsilon, 1 + args.epsilon)  # clip之后的r
             per_token_loss1 = ratio * advantages.unsqueeze(1)
             per_token_loss2 = clipped_ratio * advantages.unsqueeze(1)
+            #比较两种 rA ，取min
             per_token_loss = -(torch.min(per_token_loss1, per_token_loss2) - args.beta * per_token_kl)
+
+        # policy_loss（）
+        # completion_mask.sum(dim=1) ：每条回答有多少个有效token
+        # clamp(min=1)：让除法的时候，分母至少为0
+        # .mean()之前的是对一个回答里面的token求和平均。.mean()是同时完成对B,G的平均
         policy_loss = ((per_token_loss * completion_mask).sum(dim=1) / completion_mask.sum(dim=1).clamp(min=1)).mean()
-        loss = (policy_loss + aux_loss) / args.accumulation_steps  # scalar
+        # 计算
+        loss = (policy_loss + aux_loss) / args.accumulation_steps  # 梯度累计缩放。GRPO只有策略损失，没有cirtic
         loss.backward()
 
         if step % args.accumulation_steps == 0 or step == iters:
@@ -162,9 +184,9 @@ def grpo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_mod
             current_lr = optimizer.param_groups[0]['lr']
 
             Logger(f'Epoch:[{epoch + 1}/{args.epochs}]({step}/{iters}), '
-                   f'Reward: {avg_reward_val:.4f}, KL_ref: {kl_ref_val:.4f}, '
-                   f'Adv Std: {advantages_std_val:.4f}, Adv Mean: {advantages_mean_val:.4f}, '
-                   f'Actor Loss: {policy_loss_val:.4f}, Avg Response Len: {avg_len_val:.2f}, Learning Rate: {current_lr:.8f}')
+                    f'Reward: {avg_reward_val:.4f}, KL_ref: {kl_ref_val:.4f}, '
+                    f'Adv Std: {advantages_std_val:.4f}, Adv Mean: {advantages_mean_val:.4f}, '
+                    f'Actor Loss: {policy_loss_val:.4f}, Avg Response Len: {avg_len_val:.2f}, Learning Rate: {current_lr:.8f}')
 
             if wandb and is_main_process():
                 wandb.log({
